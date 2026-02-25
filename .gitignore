@@ -10,8 +10,6 @@ yarn.lock
 
 # Bot local data
 data/
-data/助手.txt
-data/助手.json
 
 # IDE
 .vscode/
