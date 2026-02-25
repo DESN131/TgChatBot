@@ -90,74 +90,78 @@ def get_default_role_name(role_prompts: dict[str, str]) -> str:
     return sorted(role_prompts.keys())[0]
 
 
-def create_role_history(system_prompt: str) -> list:
+def create_system_messages(system_prompt: str) -> list:
     return [{"role": "system", "content": system_prompt}]
 
 
-def create_session(session_id: str, title: str, role_prompts: dict[str, str]) -> dict:
+def create_session(session_id: str, title: str, role_name: str, role_prompts: dict[str, str]) -> dict:
     now = now_text()
-    default_role = get_default_role_name(role_prompts)
     return {
         "title": title,
         "created_at": now,
         "updated_at": now,
-        "current_role": default_role,
-        "role_histories": {
-            default_role: create_role_history(role_prompts[default_role]),
-        },
+        "role": role_name,
+        "messages": create_system_messages(role_prompts[role_name]),
     }
 
 
 def create_user_data(role_prompts: dict[str, str]) -> dict:
+    default_role = get_default_role_name(role_prompts)
     return {
         "current_session_id": "1",
         "next_session_id": 2,
-        "sessions": {"1": create_session("1", "默认对话", role_prompts)},
+        "sessions": {"1": create_session("1", "默认对话", default_role, role_prompts)},
     }
 
 
 def normalize_messages(messages: list, system_prompt: str) -> list:
     if not isinstance(messages, list):
-        return create_role_history(system_prompt)
+        return create_system_messages(system_prompt)
     if not messages:
-        return create_role_history(system_prompt)
+        return create_system_messages(system_prompt)
     first = messages[0]
     if not isinstance(first, dict) or first.get("role") != "system":
-        return create_role_history(system_prompt) + messages
+        return create_system_messages(system_prompt) + messages
     return messages
 
 
-def ensure_session_role_data(session: dict, role_prompts: dict[str, str]) -> None:
+def ensure_session_data(session: dict, role_prompts: dict[str, str]) -> None:
     default_role = get_default_role_name(role_prompts)
+    role_name = str(session.get("role") or "")
 
-    role_histories = session.get("role_histories")
-    if not isinstance(role_histories, dict) or not role_histories:
-        session["current_role"] = default_role
-        session["role_histories"] = {default_role: create_role_history(role_prompts[default_role])}
-        role_histories = session["role_histories"]
+    if not role_name and isinstance(session.get("current_role"), str):
+        role_name = session["current_role"]
 
-    current_role = str(session.get("current_role") or "")
-    if current_role not in role_histories:
-        if default_role in role_histories:
-            current_role = default_role
-        else:
-            first_role = next(iter(role_histories))
-            current_role = str(first_role)
-        session["current_role"] = current_role
+    if not role_name and isinstance(session.get("role_histories"), dict):
+        histories = session["role_histories"]
+        preferred_role = str(session.get("current_role") or "")
+        if preferred_role in histories:
+            role_name = preferred_role
+        elif default_role in histories:
+            role_name = default_role
+        elif histories:
+            role_name = next(iter(histories))
 
-    for role_name, messages in list(role_histories.items()):
-        fallback_prompt = role_prompts.get(role_name, role_prompts[default_role])
-        role_histories[role_name] = normalize_messages(messages, fallback_prompt)
+        prompt = role_prompts.get(role_name, role_prompts[default_role])
+        session["messages"] = normalize_messages(histories.get(role_name, []), prompt)
+        session["role"] = role_name
+        session.pop("role_histories", None)
+        session.pop("current_role", None)
+        return
+
+    if role_name not in role_prompts:
+        role_name = default_role
+
+    session["role"] = role_name
+    prompt = role_prompts[role_name]
+    session["messages"] = normalize_messages(session.get("messages", []), prompt)
+    session.pop("role_histories", None)
+    session.pop("current_role", None)
 
 
-def get_current_role_history(session: dict, role_prompts: dict[str, str]) -> tuple[str, list]:
-    ensure_session_role_data(session, role_prompts)
-    role_name = session["current_role"]
-    role_histories = session["role_histories"]
-    if role_name not in role_histories:
-        prompt = role_prompts.get(role_name, role_prompts[get_default_role_name(role_prompts)])
-        role_histories[role_name] = create_role_history(prompt)
-    return role_name, role_histories[role_name]
+def get_session_messages(session: dict, role_prompts: dict[str, str]) -> tuple[str, list]:
+    ensure_session_data(session, role_prompts)
+    return session["role"], session["messages"]
 
 
 def resolve_role_name(input_text: str, role_names: list[str]) -> str | None:
@@ -174,6 +178,15 @@ def resolve_role_name(input_text: str, role_names: list[str]) -> str | None:
         if role_name == stripped:
             return role_name
     return None
+
+
+def build_role_list_lines(role_prompts: dict[str, str], current_role: str | None = None) -> list[str]:
+    role_names = sorted(role_prompts.keys())
+    lines = ["角色列表（系统提示词）："]
+    for index, role_name in enumerate(role_names, start=1):
+        mark = "*" if current_role and role_name == current_role else " "
+        lines.append(f"{mark} {index}. {role_name}")
+    return lines
 
 
 def load_user_data(user_id: int, role_prompts: dict[str, str]) -> dict:
@@ -194,12 +207,13 @@ def load_user_data(user_id: int, role_prompts: dict[str, str]) -> dict:
 
     for session_id, session in list(sessions.items()):
         if not isinstance(session, dict):
-            sessions[session_id] = create_session(str(session_id), f"对话{session_id}", role_prompts)
+            default_role = get_default_role_name(role_prompts)
+            sessions[session_id] = create_session(str(session_id), f"对话{session_id}", default_role, role_prompts)
             continue
         session["title"] = str(session.get("title") or f"对话{session_id}")
         session["created_at"] = str(session.get("created_at") or now_text())
         session["updated_at"] = str(session.get("updated_at") or now_text())
-        ensure_session_role_data(session, role_prompts)
+        ensure_session_data(session, role_prompts)
 
     current_session_id = str(raw.get("current_session_id") or "")
     if current_session_id not in sessions:
@@ -226,11 +240,16 @@ def get_current_session(user_data: dict) -> tuple[str, dict]:
     return session_id, user_data["sessions"][session_id]
 
 
-def create_new_user_session(user_data: dict, role_prompts: dict[str, str], title: str | None = None) -> tuple[str, dict]:
+def create_new_user_session(
+    user_data: dict,
+    role_prompts: dict[str, str],
+    role_name: str,
+    title: str | None = None,
+) -> tuple[str, dict]:
     next_session_id = user_data["next_session_id"]
     session_id = str(next_session_id)
     session_title = (title or "").strip() or f"对话{session_id}"
-    user_data["sessions"][session_id] = create_session(session_id, session_title, role_prompts)
+    user_data["sessions"][session_id] = create_session(session_id, session_title, role_name, role_prompts)
     user_data["current_session_id"] = session_id
     user_data["next_session_id"] = next_session_id + 1
     return session_id, user_data["sessions"][session_id]
@@ -240,13 +259,12 @@ def build_help_text() -> str:
     return (
         "你好，我已接入 AI。\n\n"
         "可用命令：\n"
-        "/new [标题] - 新建对话并切换\n"
+        "/new [标题] - 新建对话（会展示角色列表并让你选择）\n"
         "/list - 查看对话列表\n"
         "/switch <ID> - 切换对话\n"
         "/delete <ID> - 删除对话\n"
         "/history [ID] - 查看对话历史\n"
         "/roles - 查看角色列表\n"
-        "/role <角色名或编号> - 切换当前对话角色\n"
         "直接发送文本即可在当前对话中聊天。"
     )
 
@@ -298,13 +316,15 @@ async def new_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     role_prompts = context.application.bot_data["role_prompts"]
     user_id = update.effective_user.id
     title = " ".join(context.args).strip() if context.args else ""
+    pending_new_chat = context.application.bot_data.setdefault("pending_new_chat", {})
+    pending_new_chat[user_id] = {"title": title}
 
-    user_data = load_user_data(user_id, role_prompts)
-    session_id, session = create_new_user_session(user_data, role_prompts, title)
-    save_user_data(user_id, user_data)
-    await update.message.reply_text(
-        f"已新建并切换到对话 {session_id}：{session['title']}（角色：{session['current_role']}）"
-    )
+    lines = build_role_list_lines(role_prompts)
+    lines.append("\n请回复角色【编号】或【名称】完成新建。")
+    lines.append("发送“取消”可取消本次新建。")
+    if title:
+        lines.append(f"当前标题：{title}")
+    await update.message.reply_text("\n".join(lines))
 
 
 async def list_chats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -323,12 +343,12 @@ async def list_chats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     lines = ["你的对话列表："]
     for session_id in sorted(user_data["sessions"], key=lambda item: int(item) if item.isdigit() else item):
         session = user_data["sessions"][session_id]
-        current_role, current_role_messages = get_current_role_history(session, role_prompts)
+        role_name, messages = get_session_messages(session, role_prompts)
         mark = "*" if session_id == current_id else " "
-        msg_count = len([m for m in current_role_messages if m.get("role") in ("user", "assistant")])
+        msg_count = len([m for m in messages if m.get("role") in ("user", "assistant")])
         lines.append(
             f"{mark} {session_id}. {session.get('title', f'对话{session_id}')}"
-            f"（角色：{current_role}，{msg_count} 条）"
+            f"（角色：{role_name}，{msg_count} 条）"
         )
     lines.append("\n* 表示当前对话")
     await update.message.reply_text("\n".join(lines))
@@ -418,7 +438,7 @@ async def history_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
 
     session = user_data["sessions"][target_id]
-    role_name, messages = get_current_role_history(session, role_prompts)
+    role_name, messages = get_session_messages(session, role_prompts)
     text = build_history_text(target_id, session, role_name, messages)
     await update.message.reply_text(text)
 
@@ -434,50 +454,12 @@ async def list_roles(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     user_id = update.effective_user.id
     user_data = load_user_data(user_id, role_prompts)
     _, session = get_current_session(user_data)
-    current_role, _ = get_current_role_history(session, role_prompts)
+    current_role, _ = get_session_messages(session, role_prompts)
 
-    role_names = sorted(role_prompts.keys())
-    lines = ["角色列表（系统提示词）："]
-    for index, role_name in enumerate(role_names, start=1):
-        mark = "*" if role_name == current_role else " "
-        lines.append(f"{mark} {index}. {role_name}")
-    lines.append("\n* 表示当前对话正在使用的角色")
-    lines.append("用法：/role <角色名或编号>")
+    lines = build_role_list_lines(role_prompts, current_role=current_role)
+    lines.append("\n每个对话角色固定，不能切换。")
+    lines.append("如需其他角色，请使用 /new 创建新对话并选择角色。")
     await update.message.reply_text("\n".join(lines))
-
-
-async def switch_role(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.message:
-        return
-    if not is_user_allowed(update):
-        await update.message.reply_text("你没有权限使用这个机器人。")
-        return
-
-    if not context.args:
-        await update.message.reply_text("用法：/role <角色名或编号>")
-        return
-
-    role_prompts = context.application.bot_data["role_prompts"]
-    user_id = update.effective_user.id
-    selected_text = " ".join(context.args).strip()
-
-    role_names = sorted(role_prompts.keys())
-    target_role = resolve_role_name(selected_text, role_names)
-    if not target_role:
-        await update.message.reply_text("角色不存在，请先使用 /roles 查看可用角色。")
-        return
-
-    user_data = load_user_data(user_id, role_prompts)
-    _, session = get_current_session(user_data)
-    ensure_session_role_data(session, role_prompts)
-    session["current_role"] = target_role
-
-    if target_role not in session["role_histories"]:
-        session["role_histories"][target_role] = create_role_history(role_prompts[target_role])
-
-    session["updated_at"] = now_text()
-    save_user_data(user_id, user_data)
-    await update.message.reply_text(f"已切换当前对话角色为：{target_role}。该角色历史与其他角色隔离。")
 
 
 async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -490,10 +472,37 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     role_prompts = context.application.bot_data["role_prompts"]
     user_id = update.effective_user.id
     user_input = update.message.text
+    pending_new_chat = context.application.bot_data.setdefault("pending_new_chat", {})
+
+    if user_id in pending_new_chat:
+        selected_text = user_input.strip()
+        if selected_text in {"取消", "cancel", "Cancel", "CANCEL"}:
+            pending_new_chat.pop(user_id, None)
+            await update.message.reply_text("已取消新建对话。")
+            return
+
+        role_names = sorted(role_prompts.keys())
+        target_role = resolve_role_name(selected_text, role_names)
+        if not target_role:
+            lines = build_role_list_lines(role_prompts)
+            lines.append("\n角色不存在，请回复正确的【编号】或【名称】。")
+            lines.append("发送“取消”可取消本次新建。")
+            await update.message.reply_text("\n".join(lines))
+            return
+
+        pending_payload = pending_new_chat.pop(user_id, {})
+        title = str(pending_payload.get("title") or "")
+        user_data = load_user_data(user_id, role_prompts)
+        session_id, session = create_new_user_session(user_data, role_prompts, target_role, title)
+        save_user_data(user_id, user_data)
+        await update.message.reply_text(
+            f"已新建并切换到对话 {session_id}：{session['title']}（角色：{target_role}）"
+        )
+        return
 
     user_data = load_user_data(user_id, role_prompts)
     _, current_session = get_current_session(user_data)
-    _, messages = get_current_role_history(current_session, role_prompts)
+    _, messages = get_session_messages(current_session, role_prompts)
     messages.append({"role": "user", "content": user_input})
 
     try:
@@ -527,7 +536,6 @@ def main() -> None:
     application.add_handler(CommandHandler("delete", delete_chat))
     application.add_handler(CommandHandler("history", history_chat))
     application.add_handler(CommandHandler("roles", list_roles))
-    application.add_handler(CommandHandler("role", switch_role))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, chat))
 
     print("Telegram Bot 已启动，等待消息中...")
