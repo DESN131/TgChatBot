@@ -1,5 +1,6 @@
 import os
 import json
+from time import monotonic
 from datetime import datetime
 from openai import OpenAI
 from dotenv import load_dotenv
@@ -17,6 +18,8 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 LLM_API_KEY = os.getenv("LLM_API_KEY")
 LLM_BASE_URL = os.getenv("LLM_BASE_URL")
 LLM_MODEL = os.getenv("LLM_MODEL")
+LLM_REQUEST_TIMEOUT_SECONDS = float(os.getenv("LLM_REQUEST_TIMEOUT_SECONDS", "60"))
+RATE_LIMIT_SECONDS = float(os.getenv("RATE_LIMIT_SECONDS", "5"))
 ALLOWED_TELEGRAM_USER_IDS_RAW = os.getenv("ALLOWED_TELEGRAM_USER_IDS", "")
 
 
@@ -42,6 +45,12 @@ if not LLM_API_KEY:
 
 if not ALLOWED_TELEGRAM_USER_IDS:
     raise ValueError("缺少环境变量 ALLOWED_TELEGRAM_USER_IDS，至少配置一个允许访问的Telegram用户ID")
+
+if LLM_REQUEST_TIMEOUT_SECONDS <= 0:
+    raise ValueError("环境变量 LLM_REQUEST_TIMEOUT_SECONDS 必须大于 0")
+
+if RATE_LIMIT_SECONDS < 0:
+    raise ValueError("环境变量 RATE_LIMIT_SECONDS 不能小于 0")
 
 client = OpenAI(
     api_key=LLM_API_KEY,
@@ -293,6 +302,20 @@ def is_user_allowed(update: Update) -> bool:
     return update.effective_user.id in ALLOWED_TELEGRAM_USER_IDS
 
 
+def is_rate_limited(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> tuple[bool, float]:
+    last_request_at = context.application.bot_data.setdefault("last_request_at", {})
+    now = monotonic()
+    last_at = last_request_at.get(user_id)
+
+    if last_at is not None:
+        elapsed = now - last_at
+        if elapsed < RATE_LIMIT_SECONDS:
+            return True, RATE_LIMIT_SECONDS - elapsed
+
+    last_request_at[user_id] = now
+    return False, 0.0
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message:
         return
@@ -505,6 +528,12 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_data = load_user_data(user_id, role_prompts)
     _, current_session = get_current_session(user_data)
     _, messages = get_session_messages(current_session, role_prompts)
+
+    limited, wait_seconds = is_rate_limited(context, user_id)
+    if limited:
+        await update.message.reply_text(f"请求过于频繁，请在 {wait_seconds:.1f} 秒后再试。")
+        return
+
     messages.append({"role": "user", "content": user_input})
 
     try:
@@ -512,6 +541,7 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             model=LLM_MODEL,
             messages=messages,
             temperature=1,
+            timeout=LLM_REQUEST_TIMEOUT_SECONDS,
         )
         answer = response.choices[0].message.content
     except Exception:
