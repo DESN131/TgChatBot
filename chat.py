@@ -43,6 +43,12 @@ if not TELEGRAM_BOT_TOKEN:
 if not LLM_API_KEY:
     raise ValueError("缺少环境变量 LLM_API_KEY")
 
+if not LLM_BASE_URL or not LLM_BASE_URL.strip():
+    raise ValueError("缺少环境变量 LLM_BASE_URL")
+
+if not LLM_MODEL or not LLM_MODEL.strip():
+    raise ValueError("缺少环境变量 LLM_MODEL")
+
 if not ALLOWED_TELEGRAM_USER_IDS:
     raise ValueError("缺少环境变量 ALLOWED_TELEGRAM_USER_IDS，至少配置一个允许访问的Telegram用户ID")
 
