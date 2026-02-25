@@ -1,7 +1,9 @@
 import os
 import json
+import logging
 from time import monotonic
 from datetime import datetime
+from logging.handlers import RotatingFileHandler
 from openai import OpenAI
 from dotenv import load_dotenv
 from telegram import Update
@@ -13,6 +15,8 @@ DATA_DIR = "data"
 ROLES_DIR = os.path.join(DATA_DIR, "roles")
 SESSIONS_DIR = os.path.join(DATA_DIR, "sessions")
 DEFAULT_ROLE_NAME = "助手"
+LOG_DIR = "logs"
+LOG_FILE = os.path.join(LOG_DIR, "app.log")
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 LLM_API_KEY = os.getenv("LLM_API_KEY")
@@ -20,6 +24,9 @@ LLM_BASE_URL = os.getenv("LLM_BASE_URL")
 LLM_MODEL = os.getenv("LLM_MODEL")
 LLM_REQUEST_TIMEOUT_SECONDS = float(os.getenv("LLM_REQUEST_TIMEOUT_SECONDS", "60"))
 RATE_LIMIT_SECONDS = float(os.getenv("RATE_LIMIT_SECONDS", "5"))
+LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
+LOG_MAX_BYTES = int(os.getenv("LOG_MAX_BYTES", str(5 * 1024 * 1024)))
+LOG_BACKUP_COUNT = int(os.getenv("LOG_BACKUP_COUNT", "3"))
 ALLOWED_TELEGRAM_USER_IDS_RAW = os.getenv("ALLOWED_TELEGRAM_USER_IDS", "")
 
 
@@ -57,6 +64,44 @@ if LLM_REQUEST_TIMEOUT_SECONDS <= 0:
 
 if RATE_LIMIT_SECONDS < 0:
     raise ValueError("环境变量 RATE_LIMIT_SECONDS 不能小于 0")
+
+if LOG_MAX_BYTES <= 0:
+    raise ValueError("环境变量 LOG_MAX_BYTES 必须大于 0")
+
+if LOG_BACKUP_COUNT < 0:
+    raise ValueError("环境变量 LOG_BACKUP_COUNT 不能小于 0")
+
+
+def setup_logger() -> logging.Logger:
+    os.makedirs(LOG_DIR, exist_ok=True)
+    logger = logging.getLogger("tgbot-chat")
+    logger.handlers.clear()
+    logger.propagate = False
+
+    level = getattr(logging, LOG_LEVEL, logging.INFO)
+    logger.setLevel(level)
+
+    formatter = logging.Formatter("%(asctime)s | %(levelname)s | %(message)s")
+
+    stream_handler = logging.StreamHandler()
+    stream_handler.setLevel(level)
+    stream_handler.setFormatter(formatter)
+
+    file_handler = RotatingFileHandler(
+        LOG_FILE,
+        maxBytes=LOG_MAX_BYTES,
+        backupCount=LOG_BACKUP_COUNT,
+        encoding="utf-8",
+    )
+    file_handler.setLevel(level)
+    file_handler.setFormatter(formatter)
+
+    logger.addHandler(stream_handler)
+    logger.addHandler(file_handler)
+    return logger
+
+
+logger = setup_logger()
 
 client = OpenAI(
     api_key=LLM_API_KEY,
@@ -308,6 +353,11 @@ def is_user_allowed(update: Update) -> bool:
     return update.effective_user.id in ALLOWED_TELEGRAM_USER_IDS
 
 
+def log_access_denied(update: Update) -> None:
+    user_id = update.effective_user.id if update.effective_user else None
+    logger.warning("拒绝未授权访问 user_id=%s", user_id)
+
+
 def is_rate_limited(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> tuple[bool, float]:
     last_request_at = context.application.bot_data.setdefault("last_request_at", {})
     now = monotonic()
@@ -326,6 +376,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message:
         return
     if not is_user_allowed(update):
+        log_access_denied(update)
         await update.message.reply_text("你没有权限使用这个机器人。")
         return
 
@@ -333,6 +384,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_id = update.effective_user.id
     user_data = load_user_data(user_id, role_prompts)
     save_user_data(user_id, user_data)
+    logger.info("/start user_id=%s", user_id)
 
     await update.message.reply_text(build_help_text())
 
@@ -341,6 +393,7 @@ async def new_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message:
         return
     if not is_user_allowed(update):
+        log_access_denied(update)
         await update.message.reply_text("你没有权限使用这个机器人。")
         return
 
@@ -349,6 +402,7 @@ async def new_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     title = " ".join(context.args).strip() if context.args else ""
     pending_new_chat = context.application.bot_data.setdefault("pending_new_chat", {})
     pending_new_chat[user_id] = {"title": title}
+    logger.info("/new user_id=%s title=%s", user_id, title or "(empty)")
 
     lines = build_role_list_lines(role_prompts)
     lines.append("\n请回复角色【编号】或【名称】完成新建。")
@@ -362,6 +416,7 @@ async def list_chats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if not update.message:
         return
     if not is_user_allowed(update):
+        log_access_denied(update)
         await update.message.reply_text("你没有权限使用这个机器人。")
         return
 
@@ -389,6 +444,7 @@ async def switch_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not update.message:
         return
     if not is_user_allowed(update):
+        log_access_denied(update)
         await update.message.reply_text("你没有权限使用这个机器人。")
         return
 
@@ -407,6 +463,7 @@ async def switch_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     user_data["current_session_id"] = target_id
     save_user_data(user_id, user_data)
+    logger.info("/switch user_id=%s session_id=%s", user_id, target_id)
     await update.message.reply_text(f"已切换到对话 {target_id}：{user_data['sessions'][target_id]['title']}")
 
 
@@ -414,6 +471,7 @@ async def delete_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not update.message:
         return
     if not is_user_allowed(update):
+        log_access_denied(update)
         await update.message.reply_text("你没有权限使用这个机器人。")
         return
 
@@ -448,6 +506,7 @@ async def delete_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         switched_tip = ""
 
     save_user_data(user_id, user_data)
+    logger.info("/delete user_id=%s session_id=%s", user_id, target_id)
     await update.message.reply_text(f"已删除对话 {target_id}：{deleted_title}{switched_tip}。")
 
 
@@ -455,6 +514,7 @@ async def history_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if not update.message:
         return
     if not is_user_allowed(update):
+        log_access_denied(update)
         await update.message.reply_text("你没有权限使用这个机器人。")
         return
 
@@ -478,6 +538,7 @@ async def list_roles(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if not update.message:
         return
     if not is_user_allowed(update):
+        log_access_denied(update)
         await update.message.reply_text("你没有权限使用这个机器人。")
         return
 
@@ -497,6 +558,7 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message:
         return
     if not is_user_allowed(update):
+        log_access_denied(update)
         await update.message.reply_text("你没有权限使用这个机器人。")
         return
 
@@ -509,6 +571,7 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         selected_text = user_input.strip()
         if selected_text in {"取消", "cancel", "Cancel", "CANCEL"}:
             pending_new_chat.pop(user_id, None)
+            logger.info("取消新建对话 user_id=%s", user_id)
             await update.message.reply_text("已取消新建对话。")
             return
 
@@ -526,6 +589,7 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         user_data = load_user_data(user_id, role_prompts)
         session_id, session = create_new_user_session(user_data, role_prompts, target_role, title)
         save_user_data(user_id, user_data)
+        logger.info("完成新建对话 user_id=%s session_id=%s role=%s", user_id, session_id, target_role)
         await update.message.reply_text(
             f"已新建并切换到对话 {session_id}：{session['title']}（角色：{target_role}）"
         )
@@ -537,10 +601,12 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     limited, wait_seconds = is_rate_limited(context, user_id)
     if limited:
+        logger.warning("触发限流 user_id=%s wait_seconds=%.2f", user_id, wait_seconds)
         await update.message.reply_text(f"请求过于频繁，请在 {wait_seconds:.1f} 秒后再试。")
         return
 
     messages.append({"role": "user", "content": user_input})
+    logger.info("处理消息 user_id=%s length=%s", user_id, len(user_input))
 
     try:
         response = client.chat.completions.create(
@@ -552,6 +618,7 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         answer = response.choices[0].message.content
     except Exception:
         messages.pop()
+        logger.exception("LLM 调用失败 user_id=%s", user_id)
         await update.message.reply_text("调用 AI 服务失败，请稍后再试。")
         return
 
@@ -562,7 +629,9 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 def main() -> None:
+    logger.info("机器人启动中")
     role_prompts = load_role_prompts()
+    logger.info("已加载角色数量: %s", len(role_prompts))
 
     application = ApplicationBuilder().token(TELEGRAM_BOT_TOKEN).build()
     application.bot_data["role_prompts"] = role_prompts
@@ -576,7 +645,7 @@ def main() -> None:
     application.add_handler(CommandHandler("roles", list_roles))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, chat))
 
-    print("Telegram Bot 已启动，等待消息中...")
+    logger.info("Telegram Bot 已启动，等待消息中...")
     application.run_polling()
 
 

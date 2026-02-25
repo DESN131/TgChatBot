@@ -9,4 +9,5 @@ services:
       - .env
     volumes:
       - ./data:/app/data
+      - ./logs:/app/logs
     command: ["python", "chat.py"]
