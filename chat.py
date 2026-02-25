@@ -14,7 +14,9 @@ SESSIONS_DIR = os.path.join(DATA_DIR, "sessions")
 DEFAULT_ROLE_NAME = "助手"
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
+LLM_API_KEY = os.getenv("LLM_API_KEY")
+LLM_BASE_URL = os.getenv("LLM_BASE_URL")
+LLM_MODEL = os.getenv("LLM_MODEL")
 ALLOWED_TELEGRAM_USER_IDS_RAW = os.getenv("ALLOWED_TELEGRAM_USER_IDS", "")
 
 
@@ -35,15 +37,15 @@ ALLOWED_TELEGRAM_USER_IDS = parse_allowed_user_ids(ALLOWED_TELEGRAM_USER_IDS_RAW
 if not TELEGRAM_BOT_TOKEN:
     raise ValueError("缺少环境变量 TELEGRAM_BOT_TOKEN")
 
-if not DEEPSEEK_API_KEY:
-    raise ValueError("缺少环境变量 DEEPSEEK_API_KEY")
+if not LLM_API_KEY:
+    raise ValueError("缺少环境变量 LLM_API_KEY")
 
 if not ALLOWED_TELEGRAM_USER_IDS:
     raise ValueError("缺少环境变量 ALLOWED_TELEGRAM_USER_IDS，至少配置一个允许访问的Telegram用户ID")
 
 client = OpenAI(
-    api_key=DEEPSEEK_API_KEY,
-    base_url="https://api.deepseek.com",
+    api_key=LLM_API_KEY,
+    base_url=LLM_BASE_URL,
 )
 
 
@@ -507,7 +509,7 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     try:
         response = client.chat.completions.create(
-            model="deepseek-chat",
+            model=LLM_MODEL,
             messages=messages,
             temperature=1,
         )
